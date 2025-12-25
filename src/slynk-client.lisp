@@ -19,6 +19,12 @@
   ()
   (:documentation "Network problem while evaluating a form."))
 
+(defvar *write-string-hook* nil
+  "Optional hook for :write-string events.
+When non-nil, can be either a function of one argument STRING or a stream.
+If a function, it is called with STRING. If a stream, STRING is written to it.
+Otherwise, output goes to *STANDARD-OUTPUT*.")
+
 (defclass slynk-connection ()
   ((host-name :reader host-name
               :type string
@@ -122,7 +128,10 @@ symbols in the printed output contain their package names.")
   "Sends SEXP to a Slynk server over USOCKET.  The s-expression is read and
 evaluated by the remote Lisp."
   (let* ((payload (with-standard-io-syntax
-		    (let ((*package* *io-package*))
+		    (let ((*package* *io-package*)
+                          ;; Prevent SBCL from using #A array syntax for strings
+                          ;; which other implementations (ABCL, etc.) can't read
+                          (*print-readably* nil))
 		      (prin1-to-string sexp))))
          (utf8-payload (string-to-utf8-octets payload))
          ;; The payload always includes one more octet, an encoded newline character at the end.
@@ -235,16 +244,19 @@ are communications problems."
     ;; When a remote computation signals a condition and control ends up in the debugger, Slynk
     ;; sends these events back to pop up a Slime breakpoint window.  Forward the events to Slime.
     ;; Modify the thread ID of each event to uniquely identify which remote Lisp generated it.
+    ;; Debug events from remote Lisp - suppress raw output since we don't have Emacs.
+    ;; Errors are handled through the eval wrapper's error catching.
     ((:debug-activate thread level &optional select)
-     (incf thread (thread-offset connection))
-     (send-to-emacs `(:debug-activate ,thread ,level ,select)))
+     (declare (ignore thread level select)))
     ((:debug thread level condition restarts frames continuations)
-     (incf thread (thread-offset connection))
-     ;;TODO: Change this there is no Emacs here
-     (send-to-emacs `(:debug ,thread ,level ,condition ,restarts ,frames ,continuations)))
+     (declare (ignore thread level restarts frames continuations))
+     ;; Just extract the condition message for potential use
+     (when (and condition (listp condition) (first condition))
+       ;; condition is (message type-string annotations)
+       ;; Don't print here - let the eval wrapper handle errors
+       nil))
     ((:debug-return thread level stepping)
-     (incf thread (thread-offset connection))
-     (send-to-emacs `(:debug-return ,thread ,level ,stepping)))
+     (declare (ignore thread level stepping)))
 
     ((:emacs-interrupt thread)
      (slime-send `(:emacs-interrupt ,thread) connection))
@@ -280,6 +292,18 @@ are communications problems."
      (print (list :inspect what wait-thread wait-tag)))
     ((:background-message message)
      (print (list :background-message message)))
+    ;; Handle streaming output from remote Lisp
+    ((:write-string string &rest args)
+     (declare (ignore args))
+     (cond
+       ((functionp *write-string-hook*)
+        (funcall *write-string-hook* string))
+       ((streamp *write-string-hook*)
+        (write-string string *write-string-hook*)
+        (finish-output *write-string-hook*))
+       (t
+        (write-string string)
+        (finish-output))))
     ((:debug-condition thread message)
      (assert thread)
      (print (list :debug-condition thread message)))
@@ -295,6 +319,80 @@ are communications problems."
      (print (list :emacs-skipped-packet packet)))
     (t
      (error "Unknown event received: ~S" event))))
+
+(defun safe-read-from-string-with-packages (string)
+  "Read STRING, auto-creating missing packages and symbols as needed.
+When a package-not-found or symbol-not-found error occurs, creates the missing
+package/symbol and retries. This allows reading Slynk messages that contain
+symbols from packages that exist only on the remote Lisp
+(e.g., features like CHIPZ-SYSTEM:GRAY-STREAMS)."
+  (let ((packages-created nil)
+        (max-retries 100))  ; Prevent infinite loops
+    (unwind-protect
+         (loop for retry from 0 below max-retries
+               do (handler-case
+                      (return (with-standard-io-syntax
+                                (let ((*package* *io-package*))
+                                  (read-from-string string))))
+                    ;; SBCL signals SB-INT:SIMPLE-READER-PACKAGE-ERROR
+                    ;; Other implementations may signal READER-ERROR or PACKAGE-ERROR
+                    (error (e)
+                      (multiple-value-bind (pkg-name sym-name)
+                          (extract-missing-package-or-symbol e)
+                        (cond
+                          ;; Package doesn't exist - create it
+                          ((and pkg-name (not (find-package pkg-name)))
+                           (make-package pkg-name :use nil)
+                           (push pkg-name packages-created))
+                          ;; Package exists but symbol not found - intern and export it
+                          ((and pkg-name sym-name (find-package pkg-name))
+                           (let ((pkg (find-package pkg-name)))
+                             (export (intern sym-name pkg) pkg)))
+                          ;; Not a package/symbol error, re-signal
+                          (t (error e))))))
+               finally (error "Too many package/symbol creation retries"))
+      ;; Clean up packages we created
+      (dolist (pkg packages-created)
+        (ignore-errors (delete-package pkg))))))
+
+(defun extract-missing-package-or-symbol (condition)
+  "Extract package and symbol names from a reader error condition.
+Returns (VALUES package-name symbol-name) where either may be NIL.
+- If package doesn't exist: returns (package-name NIL)
+- If symbol not found in package: returns (package-name symbol-name)"
+  #+sbcl
+  (when (typep condition 'sb-int:simple-reader-package-error)
+    (let ((msg (princ-to-string condition)))
+      (cond
+        ;; "Package FOO does not exist."
+        ((search "does not exist" msg)
+         (let* ((start (position #\Space msg))
+                (end (when start (position #\Space msg :start (1+ start)))))
+           (when (and start end)
+             (values (subseq msg (1+ start) end) nil))))
+        ;; "Symbol \"BAR\" not found in the FOO package."
+        ((search "not found in the" msg)
+         (let* ((sym-start (position #\" msg))
+                (sym-end (when sym-start (position #\" msg :start (1+ sym-start))))
+                (pkg-marker (search " package" msg))
+                (pkg-end pkg-marker)
+                (pkg-start (when pkg-end
+                             (position #\Space msg :end pkg-end :from-end t))))
+           (when (and sym-start sym-end pkg-start pkg-end)
+             (values (subseq msg (1+ pkg-start) pkg-end)
+                     (subseq msg (1+ sym-start) sym-end))))))))
+  #-sbcl
+  (let ((msg (princ-to-string condition)))
+    (cond
+      ((and (search "package" (string-downcase msg))
+            (or (search "does not exist" (string-downcase msg))
+                (search "not found" (string-downcase msg))))
+       (let* ((start (or (search "Package " msg)
+                         (search "package " msg)))
+              (name-start (when start (+ start 8)))
+              (name-end (when name-start (position #\Space msg :start name-start))))
+         (when (and name-start name-end)
+           (values (subseq msg name-start name-end) nil)))))))
 
 (defun slime-net-read (connection)
   "Reads a Slynk message from a network CONNECTION to a Slynk server.  Returns
@@ -315,9 +413,7 @@ the Slynk event or NIL, if there was a problem reading data."
 	    (if (/= (safe-read-sequence message-buffer stream) length)
 		nil
                 (let ((message (utf8-octets-to-string message-buffer)))
-                  (with-standard-io-syntax
-		    (let ((*package* *io-package*))
-		      (read-from-string message))))))))))
+                  (safe-read-from-string-with-packages message))))))))
 
 (defmacro slime-rex ((&rest saved-vars) (sexp connection) &body continuations)
   "(slime-rex (VAR ...) (SEXP CONNECTION) CLAUSES ...)
@@ -385,8 +481,12 @@ SLIME-NETWORK-ERROR when there are network problems sending SEXP."
       ;; on the DONE condition variable, which has already been notified.  Also, CONDITION-WAIT can
       ;; return spuriously before DONE has been notified, so wait again if our result is not yet
       ;; available.
+      ;; Use a timeout to periodically check if the connection is still alive.
       (loop until result-available
-	    do (bordeaux-threads:condition-wait done done-lock)))
+	    do (bordeaux-threads:condition-wait done done-lock :timeout 1)
+	       ;; Check if connection died while we were waiting
+	       (when (eq (state connection) :dead)
+		 (error 'slime-network-error))))
     (when (and (consp result) (eq (car result) +abort+))
       (error "Evaluation aborted on ~s." (cdr result)))
     result))
